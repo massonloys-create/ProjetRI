@@ -8,18 +8,18 @@ class WAE(nn.Module):
 
     def __init__(self,
                  in_channels: int = 1,
-                 latent_dim: int = 12,
+                 latent_dim: int = 8,
                  hidden_dims: list = None,
-                 z_var: float = 2.,
-                 reg_weight: float = 100.,
-                 mmd_kernel: str = 'rbf',
+                 z_var: float = 1.,
+                 reg_weight: float = 10.,
+                 mmd_kernel: str = 'imq',
                  **kwargs) -> None:
         super().__init__()
 
-        self.latent_dim = latent_dim
-        self.z_var = z_var
-        self.reg_weight = reg_weight 
-        self.mmd_kernel = mmd_kernel
+        self.latent_dim = latent_dim      # d_z = 8 comme le VAE (poly, point 3.1) : z est le code, pas (mu, log_var)
+        self.z_var = z_var                # variance sigma_z^2 de la loi a priori N(0, sigma_z^2 I)
+        self.reg_weight = reg_weight      # lambda (10 dans [26] sur MNIST)
+        self.mmd_kernel = mmd_kernel      # 'imq' (poly) ou 'rbf'
 
         if hidden_dims is None:
             hidden_dims = [128, 256, 512, 1024]   # réglages de [26] sur MNIST
@@ -40,7 +40,7 @@ class WAE(nn.Module):
 
         self.encoder = nn.Sequential(*modules)
 
-        #Latent dimension a dim 12 parce que dans VAE il y a 2 tete de 8 dim
+        # encodeur déterministe : une seule tête dense qui donne directement le code z
         self.z_hat = nn.Linear(self.hidden_dims[-1] * 4, latent_dim)
 
         ###### Décodeur ######
@@ -82,9 +82,9 @@ class WAE(nn.Module):
 
     def encode(self, input):
         """
-        Encode l'entrée et renvoie les paramètres de la loi gaussienne Q(z | x).
+        Encode l'entrée et renvoie le code déterministe z = E(x).
         :param input: (Tensor) [N x C x H x W]
-        :return: (list) [mu, log_var], chacun de taille [N x latent_dim]
+        :return: (Tensor) [N x latent_dim]
         """
         result = self.encoder(input)
         result = torch.flatten(result, start_dim=1)
@@ -104,31 +104,45 @@ class WAE(nn.Module):
         z_hat = self.encode(input)
         return [self.decode(z_hat), input, z_hat]
 
+    ###### Noyaux ######
+    # x1 : [N x 1 x D], x2 : [1 x M x D] (diffusion) -> on renvoie la matrice [N x M] des k(x1_i, x2_j)
+    # La diagonale n'est PAS retirée ici : c'est compute_mmd qui s'en charge.
+
     def compute_rbf(self, x1, x2, eps = 1e-7):
         z_dim = x2.size(-1)
-        sigma = 2. * z_dim * self.z_var
-        result = torch.exp(-((x1 - x2).pow(2).mean(-1) / sigma))
+        C = 2. * z_dim * self.z_var
+        dist2 = (x1 - x2).pow(2).sum(dim=-1)       # somme (et non moyenne) sur les coordonnées
+        result = torch.exp(-dist2 / C)
         return result
 
     def compute_inv_mult_quad(self, x1, x2, eps = 1e-7):
         z_dim = x2.size(-1)
-        C = 2 * z_dim * self.z_var
-        kernel = C / (eps + C + (x1 - x2).pow(2).sum(dim = -1))
-        result = kernel.sum() - kernel.diag().sum()
+        C = 2. * z_dim * self.z_var
+        dist2 = (x1 - x2).pow(2).sum(dim=-1)
+        result = C / (eps + C + dist2)
         return result
 
-        
-    def compute_mmd(self, z, reg_weight, compute_kernel):
-        # Sample from prior (Gaussian) distribution
-        prior_z = torch.randn_like(z)
 
-        prior_z__kernel = compute_kernel(prior_z, prior_z)
-        z__kernel = compute_kernel(z, z)
-        priorz_z__kernel = compute_kernel(prior_z, z)
+    def compute_mmd(self, z, compute_kernel):
+        """
+        Estimateur sans biais (U-statistique, formule (4) du poly) de MMD^2(P_Z, Q_Z), non pondéré.
+        """
+        n = z.size(0)
 
-        mmd = reg_weight * prior_z__kernel.mean() + \
-            reg_weight * z__kernel.mean() - \
-            2 * reg_weight * priorz_z__kernel.mean()
+        # échantillon de la loi a priori N(0, z_var I)
+        prior_z = torch.randn_like(z) * (self.z_var ** 0.5)
+
+        # [N x 1 x D] et [1 x N x D] : le noyau est calculé sur TOUTES les paires (i, j)
+        prior_z__kernel = compute_kernel(prior_z.unsqueeze(1), prior_z.unsqueeze(0))
+        z__kernel = compute_kernel(z.unsqueeze(1), z.unsqueeze(0))
+        priorz_z__kernel = compute_kernel(prior_z.unsqueeze(1), z.unsqueeze(0))
+
+        # on retire la diagonale des deux premiers termes (pas du terme croisé)
+        terme_prior = (prior_z__kernel.sum() - prior_z__kernel.diag().sum()) / (n * (n - 1))
+        terme_z = (z__kernel.sum() - z__kernel.diag().sum()) / (n * (n - 1))
+        terme_croise = priorz_z__kernel.mean()
+
+        mmd = terme_prior + terme_z - 2 * terme_croise
         return mmd
 
     def mmd_loss(self, *args, **kwargs) -> dict:
@@ -137,30 +151,31 @@ class WAE(nn.Module):
         recons = args[0]
         latent = args[2]
         batch_size = input.size(0)
-        bias_corr = batch_size *  (batch_size - 1)
-        weight = self.reg_weight / bias_corr
 
-        recons_loss =F.mse_loss(input, recons, reduction='sum') / batch_size
+        # c(x, y) = ||x - y||^2 sommé sur les pixels, moyenné sur le lot
+        recons_loss = F.mse_loss(input, recons, reduction='sum') / batch_size
 
         if self.mmd_kernel == 'rbf':
-            mmd_loss = self.compute_mmd(latent, weight, self.compute_rbf)
+            mmd2 = self.compute_mmd(latent, self.compute_rbf)
         elif self.mmd_kernel == 'imq':
-            mmd_loss = self.compute_mmd(latent, weight, self.compute_inv_mult_quad)
+            mmd2 = self.compute_mmd(latent, self.compute_inv_mult_quad)
         else:
             raise ValueError("Invalid MMD kernel")
 
+        mmd_loss = self.reg_weight * mmd2          # lambda * MMD^2
+
         loss = recons_loss + mmd_loss
-        return {'loss': loss, 'Reconstruction_Loss':recons_loss, 'MMD': mmd_loss}
+        return {'loss': loss, 'Reconstruction_Loss':recons_loss, 'MMD': mmd_loss, 'MMD2': mmd2}
 
 
     def sample(self, num_samples: int, current_device, **kwargs):
         """
-        Tire z ~ N(0, I) (la loi a priori) et renvoie les images décodées.
+        Tire z ~ N(0, z_var I) (la loi a priori) et renvoie les images décodées.
         :param num_samples: (Int) nombre d'échantillons
         :param current_device: device du modèle
         :return: (Tensor) [num_samples x 1 x 28 x 28]
         """
-        z = torch.randn(num_samples, self.latent_dim)
+        z = torch.randn(num_samples, self.latent_dim) * (self.z_var ** 0.5)
         z = z.to(current_device)
 
         samples = self.decode(z)
@@ -168,7 +183,7 @@ class WAE(nn.Module):
 
     def generate(self, x, **kwargs):
         """
-        Renvoie la reconstruction d'une image x (avec le bruit de l'encodeur).
+        Renvoie la reconstruction d'une image x (encodeur déterministe).
         :param x: (Tensor) [B x C x H x W]
         :return: (Tensor) [B x C x H x W]
         """
