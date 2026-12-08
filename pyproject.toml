@@ -16,11 +16,20 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
     "seaborn>=0.13.2",
-    "torch>=2.15.0",
+    "torch>=2.10.0",
     "torchinfo>=1.8.0",
-    "torchvision>=0.29.2",
+    "torchvision>=0.20.2",
     "tqdm>=4.70.1",
 ]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [project.scripts]
 projetri = "projetri:main"
